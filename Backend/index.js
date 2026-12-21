@@ -5,63 +5,122 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import mongoose from 'mongoose';
+import { connectDB } from './config/db.js';
 import {
-  db,
-  initDatabase,
   hashPassword,
   verifyPassword,
   encryptCredential,
   decryptCredential,
-} from './db.js';
+} from './utils/crypto.js';
+import { User } from './models/User.js';
+import { FeePayment } from './models/FeePayment.js';
+import { Attendance } from './models/Attendance.js';
+import { HolidayRequest } from './models/HolidayRequest.js';
+import { Message } from './models/Message.js';
+import { StudySession } from './models/StudySession.js';
+import { SaturdayTestMark } from './models/SaturdayTestMark.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-initDatabase();
-
 const app = express();
 app.set('trust proxy', 1);
-app.use(express.json());
+app.set('etag', false);
+app.use(express.json({ limit: '1mb' }));
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  next();
+});
 
 // Configure CORS for cross-origin frontend deployments (e.g. Vercel -> Render)
-const configuredOrigins = (process.env.CORS_ORIGIN || '')
-  .split(',')
+const configuredOrigins = [
+  ...(process.env.CORS_ORIGIN || '').split(','),
+  ...(process.env.FRONTEND_URL || '').split(','),
+]
   .map((o) => o.trim().replace(/\/+$/, ''))
   .filter(Boolean);
+
+const isProd = process.env.NODE_ENV === 'production';
+
+function isLocalhostOrigin(origin) {
+  try {
+    const { hostname } = new URL(origin);
+    return hostname === 'localhost' || hostname === '127.0.0.1';
+  } catch {
+    return false;
+  }
+}
 
 const corsOptions = {
   origin(origin, callback) {
     if (!origin) return callback(null, true);
     const normalized = origin.replace(/\/+$/, '');
     if (
-      configuredOrigins.length === 0 ||
-      configuredOrigins.includes('*') ||
-      configuredOrigins.includes(normalized)
+      configuredOrigins.includes(normalized) ||
+      (!isProd && (configuredOrigins.length === 0 || isLocalhostOrigin(normalized))) ||
+      (configuredOrigins.includes('*') && !isProd)
     ) {
       return callback(null, true);
     }
     return callback(null, false);
   },
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'Cache-Control', 'Pragma', 'Expires'],
   credentials: true,
 };
 
 app.use(cors(corsOptions));
 app.options('/{*splat}', cors(corsOptions));
 
-app.get('/api/health', (_req, res) => {
-  const row = db.prepare('SELECT COUNT(*) AS cnt FROM users').get();
-  res.json({ ok: true, runtime: 'node-sqlite', users: Number(row?.cnt || 0) });
+const asyncHandler = (fn) => (req, res, next) =>
+  Promise.resolve(fn(req, res, next)).catch(next);
+
+// Ensure MongoDB connection and disable HTTP caching on all API responses
+app.use('/api', async (_req, res, next) => {
+  res.set({
+    'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate',
+    Pragma: 'no-cache',
+    Expires: '0',
+    'Surrogate-Control': 'no-store',
+  });
+  try {
+    await connectDB();
+    next();
+  } catch (err) {
+    res.status(500).json({
+      error: isProd ? 'Database connection error.' : err.message || 'Database connection error.',
+    });
+  }
 });
 
-const PORT = process.env.PORT || 3000;
-const TOKEN_SECRET =
-  process.env.SR_TOKEN_SECRET ||
-  process.env.JWT_SECRET ||
-  'sr-class-session-hmac-secret-2026';
+app.get(
+  '/api/health',
+  asyncHandler(async (_req, res) => {
+    const userCount = await User.countDocuments();
+    res.json({
+      ok: true,
+      runtime: 'mongodb-mongoose',
+      connected: mongoose.connection.readyState === 1,
+      database: mongoose.connection?.name || null,
+      users: userCount,
+    });
+  })
+);
+
+const PORT = Number(process.env.PORT) || 5000;
+
+function getTokenSecret() {
+  const secret = process.env.JWT_SECRET || process.env.SR_TOKEN_SECRET;
+  if (secret) return secret;
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('JWT_SECRET environment variable must be set in production.');
+  }
+  return 'sr-class-dev-session-hmac-secret';
+}
 
 function signToken(payload) {
   const data = Buffer.from(JSON.stringify(payload)).toString('base64url');
-  const sig = crypto.createHmac('sha256', TOKEN_SECRET).update(data).digest('base64url');
+  const sig = crypto.createHmac('sha256', getTokenSecret()).update(data).digest('base64url');
   return `${data}.${sig}`;
 }
 
@@ -70,7 +129,7 @@ function verifyToken(token) {
   const parts = token.split('.');
   if (parts.length !== 2) return null;
   const [data, sig] = parts;
-  const expected = crypto.createHmac('sha256', TOKEN_SECRET).update(data).digest('base64url');
+  const expected = crypto.createHmac('sha256', getTokenSecret()).update(data).digest('base64url');
   const sigBuf = Buffer.from(sig);
   const expBuf = Buffer.from(expected);
   if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
@@ -99,37 +158,61 @@ function parseCookies(req) {
   return cookies;
 }
 
-function getAuthUser(req) {
+async function getAuthUser(req) {
   const cookies = parseCookies(req);
   const authHeader = req.headers.authorization;
   const token =
     (authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null) ||
     cookies.sr_token;
   const payload = verifyToken(token);
-  if (!payload) return null;
-  const user = db
-    .prepare(
-      'SELECT id, user_id, role, name, class_level, monthly_fee, fee_reminder_day FROM users WHERE id = ?'
-    )
-    .get(payload.id);
+  if (!payload || !mongoose.isValidObjectId(payload.id)) return null;
+  const user = await User.findById(payload.id)
+    .select('_id user_id role name class_level monthly_fee fee_reminder_day')
+    .lean();
   return user || null;
 }
 
-function requireAuth(req, res, next) {
-  const user = getAuthUser(req);
-  if (!user) return res.status(401).json({ error: 'Authentication required' });
-  req.user = user;
-  next();
+async function requireAuth(req, res, next) {
+  try {
+    const user = await getAuthUser(req);
+    if (!user) return res.status(401).json({ error: 'Authentication required' });
+    req.user = user;
+    next();
+  } catch (err) {
+    next(err);
+  }
 }
 
 function requireRole(role) {
-  return (req, res, next) => {
-    const user = getAuthUser(req);
-    if (!user) return res.status(401).json({ error: 'Authentication required' });
-    if (user.role !== role) return res.status(403).json({ error: 'Access denied' });
-    req.user = user;
-    next();
+  return async (req, res, next) => {
+    try {
+      const user = await getAuthUser(req);
+      if (!user) return res.status(401).json({ error: 'Authentication required' });
+      if (user.role !== role) return res.status(403).json({ error: 'Access denied' });
+      req.user = user;
+      next();
+    } catch (err) {
+      next(err);
+    }
   };
+}
+
+function escapeRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function isValidYMD(value) {
+  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value);
+}
+
+function isValidMonthKey(value) {
+  return typeof value === 'string' && /^\d{4}-\d{2}$/.test(value);
+}
+
+function parseClassLevel(value) {
+  if (value === undefined || value === null || value === '') return null;
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 1 && n <= 12 ? n : null;
 }
 
 function formatLocalYMD(d) {
@@ -148,8 +231,6 @@ function getMonthKey(date = new Date()) {
 
 /**
  * Returns the most recent Friday (YYYY-MM-DD) on or before `refDate`.
- * Every Friday this advances to today's Friday, automatically clearing the
- * prior week's Saturday test marks from the student's active display.
  */
 function getLastFridayStr(refDate = new Date()) {
   const d = new Date(refDate.getFullYear(), refDate.getMonth(), refDate.getDate());
@@ -159,10 +240,7 @@ function getLastFridayStr(refDate = new Date()) {
 }
 
 /**
- * Default Saturday test date for the current weekly cycle:
- * - On Friday: tomorrow's upcoming Saturday
- * - On Saturday: today
- * - Sun..Thu: the most recent Saturday
+ * Default Saturday test date for the current weekly cycle.
  */
 function getDefaultSaturdayDateStr(refDate = new Date()) {
   const d = new Date(refDate.getFullYear(), refDate.getMonth(), refDate.getDate());
@@ -178,7 +256,7 @@ function getDefaultSaturdayDateStr(refDate = new Date()) {
 
 function serializeUser(u) {
   return {
-    id: u.id,
+    id: String(u._id),
     userId: u.user_id,
     role: u.role,
     name: u.name,
@@ -189,55 +267,63 @@ function serializeUser(u) {
 }
 
 // ==================== AUTH ROUTES ====================
-app.post('/api/auth/login', (req, res) => {
-  const { userId, password } = req.body || {};
-  const cleanId = String(userId || '').trim();
-  const rawPass = String(password || '');
-  const trimmedPass = rawPass.trim();
-  if (!cleanId || !rawPass) {
-    return res.status(400).json({ error: 'User ID / Username and Password are required.' });
-  }
+app.post(
+  '/api/auth/login',
+  asyncHandler(async (req, res) => {
+    const { userId, password } = req.body || {};
+    const cleanId = String(userId || '').trim();
+    const rawPass = String(password || '');
+    const trimmedPass = rawPass.trim();
+    if (!cleanId || !rawPass) {
+      return res.status(400).json({ error: 'User ID / Username and Password are required.' });
+    }
 
-  // Match exact User ID first (case-insensitive), then fallback to Full Name / Username
-  const byId = db.prepare('SELECT * FROM users WHERE user_id = ? COLLATE NOCASE').all(cleanId);
-  const byName = db.prepare('SELECT * FROM users WHERE TRIM(name) = ? COLLATE NOCASE').all(cleanId);
-  const candidates = [...byId, ...byName.filter((u) => !byId.some((b) => b.id === u.id))];
+    // Match exact User ID first (case-insensitive), then fallback to Full Name / Username
+    const byId = await User.find({ user_id_lower: cleanId.toLowerCase() }).lean();
+    const byName = await User.find({
+      name: { $regex: `^${escapeRegex(cleanId)}$`, $options: 'i' },
+    }).lean();
+    const seenIds = new Set(byId.map((u) => String(u._id)));
+    const candidates = [...byId, ...byName.filter((u) => !seenIds.has(String(u._id)))];
 
-  const user = candidates.find(
-    (candidate) =>
-      verifyPassword(rawPass, candidate.password_hash) ||
-      (trimmedPass && trimmedPass !== rawPass && verifyPassword(trimmedPass, candidate.password_hash))
-  );
+    const user = candidates.find(
+      (candidate) =>
+        verifyPassword(rawPass, candidate.password_hash) ||
+        (trimmedPass && trimmedPass !== rawPass && verifyPassword(trimmedPass, candidate.password_hash))
+    );
 
-  if (!user) {
-    return res.status(401).json({ error: 'Invalid User ID / Username or Password.' });
-  }
+    if (!user) {
+      return res.status(401).json({ error: 'Invalid User ID / Username or Password.' });
+    }
 
-  const token = signToken({
-    id: user.id,
-    role: user.role,
-    exp: Date.now() + 1000 * 60 * 60 * 24 * 7, // 7 days
-  });
+    const token = signToken({
+      id: String(user._id),
+      role: user.role,
+      exp: Date.now() + 1000 * 60 * 60 * 24 * 7,
+    });
 
-  const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
-  const isCrossOrigin = Boolean(req.headers.origin && !req.headers.origin.includes('localhost'));
-  const cookieAttrs = isCrossOrigin && isHttps
-    ? 'HttpOnly; Path=/; SameSite=None; Secure'
-    : `HttpOnly; Path=/; SameSite=Lax${isHttps ? '; Secure' : ''}`;
+    const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+    const isCrossOrigin = Boolean(req.headers.origin && !isLocalhostOrigin(req.headers.origin));
+    const cookieAttrs =
+      isCrossOrigin && isHttps
+        ? 'HttpOnly; Path=/; SameSite=None; Secure'
+        : `HttpOnly; Path=/; SameSite=Lax${isHttps ? '; Secure' : ''}`;
 
-  res.setHeader(
-    'Set-Cookie',
-    `sr_token=${encodeURIComponent(token)}; ${cookieAttrs}; Max-Age=${60 * 60 * 24 * 7}`
-  );
-  res.json({ user: serializeUser(user), token });
-});
+    res.setHeader(
+      'Set-Cookie',
+      `sr_token=${encodeURIComponent(token)}; ${cookieAttrs}; Max-Age=${60 * 60 * 24 * 7}`
+    );
+    res.json({ user: serializeUser(user), token });
+  })
+);
 
 app.post('/api/auth/logout', (req, res) => {
   const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
-  const isCrossOrigin = Boolean(req.headers.origin && !req.headers.origin.includes('localhost'));
-  const cookieAttrs = isCrossOrigin && isHttps
-    ? 'HttpOnly; Path=/; SameSite=None; Secure'
-    : `HttpOnly; Path=/; SameSite=Lax${isHttps ? '; Secure' : ''}`;
+  const isCrossOrigin = Boolean(req.headers.origin && !isLocalhostOrigin(req.headers.origin));
+  const cookieAttrs =
+    isCrossOrigin && isHttps
+      ? 'HttpOnly; Path=/; SameSite=None; Secure'
+      : `HttpOnly; Path=/; SameSite=Lax${isHttps ? '; Secure' : ''}`;
   res.setHeader('Set-Cookie', `sr_token=; ${cookieAttrs}; Max-Age=0`);
   res.json({ ok: true });
 });
@@ -246,625 +332,867 @@ app.get('/api/auth/me', requireAuth, (req, res) => {
   res.json({ user: serializeUser(req.user) });
 });
 
-app.post('/api/teacher/change-password', requireRole('teacher'), (req, res) => {
-  const { currentPassword, newPassword } = req.body || {};
-  const rawCurrent = String(currentPassword || '');
-  const trimmedCurrent = rawCurrent.trim();
-  const cleanNew = String(newPassword || '').trim();
+app.post(
+  '/api/teacher/change-password',
+  requireRole('teacher'),
+  asyncHandler(async (req, res) => {
+    const { currentPassword, newPassword } = req.body || {};
+    const rawCurrent = String(currentPassword || '');
+    const trimmedCurrent = rawCurrent.trim();
+    const cleanNew = String(newPassword || '').trim();
 
-  if (!rawCurrent || !cleanNew) {
-    return res.status(400).json({ error: 'Current password and new password are required.' });
-  }
-  if (cleanNew.length < 3) {
-    return res.status(400).json({ error: 'New password must be at least 3 characters long.' });
-  }
+    if (!rawCurrent || !cleanNew) {
+      return res.status(400).json({ error: 'Current password and new password are required.' });
+    }
+    if (cleanNew.length < 3) {
+      return res.status(400).json({ error: 'New password must be at least 3 characters long.' });
+    }
 
-  const teacher = db.prepare("SELECT * FROM users WHERE id = ? AND role = 'teacher'").get(req.user.id);
-  if (!teacher) {
-    return res.status(404).json({ error: 'Teacher account not found.' });
-  }
+    const teacher = await User.findOne({ _id: req.user._id, role: 'teacher' });
+    if (!teacher) {
+      return res.status(404).json({ error: 'Teacher account not found.' });
+    }
 
-  const currentValid =
-    verifyPassword(rawCurrent, teacher.password_hash) ||
-    (trimmedCurrent && trimmedCurrent !== rawCurrent && verifyPassword(trimmedCurrent, teacher.password_hash));
-  if (!currentValid) {
-    return res.status(400).json({ error: 'Current password is incorrect.' });
-  }
+    const currentValid =
+      verifyPassword(rawCurrent, teacher.password_hash) ||
+      (trimmedCurrent &&
+        trimmedCurrent !== rawCurrent &&
+        verifyPassword(trimmedCurrent, teacher.password_hash));
+    if (!currentValid) {
+      return res.status(400).json({ error: 'Current password is incorrect.' });
+    }
 
-  db.prepare('UPDATE users SET password_hash = ?, password_enc = ? WHERE id = ?').run(
-    hashPassword(cleanNew),
-    encryptCredential(cleanNew),
-    teacher.id
-  );
+    teacher.password_hash = hashPassword(cleanNew);
+    teacher.password_enc = encryptCredential(cleanNew);
+    await teacher.save();
 
-  res.json({ ok: true });
-});
+    res.json({ ok: true });
+  })
+);
 
 // ==================== TEACHER ADMIN ROUTES ====================
-app.get('/api/teacher/students', requireRole('teacher'), (req, res) => {
-  const classLevel = req.query.classLevel ? Number(req.query.classLevel) : null;
-  const search = req.query.search ? String(req.query.search).trim().toLowerCase() : '';
-  const date = req.query.date ? String(req.query.date) : getTodayStr();
-  const monthKey = req.query.month ? String(req.query.month) : getMonthKey();
+app.get(
+  '/api/teacher/students',
+  requireRole('teacher'),
+  asyncHandler(async (req, res) => {
+    const classLevel = parseClassLevel(req.query.classLevel);
+    const search = req.query.search ? String(req.query.search).trim() : '';
+    const date = req.query.date ? String(req.query.date).trim() : getTodayStr();
+    const monthKey = req.query.month ? String(req.query.month).trim() : getMonthKey();
+    if (!isValidYMD(date)) {
+      return res.status(400).json({ error: 'Invalid date format (expected YYYY-MM-DD).' });
+    }
+    if (!isValidMonthKey(monthKey)) {
+      return res.status(400).json({ error: 'Invalid month format (expected YYYY-MM).' });
+    }
 
-  let sql = `
-    SELECT u.*,
-      a.status AS attendance_status,
-      fp.status AS fee_status,
-      fp.paid_at AS fee_paid_at
-    FROM users u
-    LEFT JOIN attendance a ON a.student_id = u.id AND a.date = ?
-    LEFT JOIN fee_payments fp ON fp.student_id = u.id AND fp.month_key = ?
-    WHERE u.role = 'student'
-  `;
-  const params = [date, monthKey];
+    const filter = { role: 'student' };
+    if (classLevel) {
+      filter.class_level = classLevel;
+    }
+    if (search) {
+      const safe = escapeRegex(search);
+      filter.$or = [
+        { name: { $regex: safe, $options: 'i' } },
+        { user_id: { $regex: safe, $options: 'i' } },
+      ];
+    }
 
-  if (classLevel && classLevel >= 1 && classLevel <= 12) {
-    sql += ' AND u.class_level = ?';
-    params.push(classLevel);
-  }
-  if (search) {
-    sql += ' AND (LOWER(u.name) LIKE ? OR LOWER(u.user_id) LIKE ?)';
-    params.push(`%${search}%`, `%${search}%`);
-  }
-  sql += ' ORDER BY u.class_level ASC, u.name ASC';
+    const rows = await User.find(filter).sort({ class_level: 1, name: 1 }).lean();
+    const studentIds = rows.map((r) => r._id);
 
-  const rows = db.prepare(sql).all(...params);
-  const students = rows.map((r) => ({
-    id: r.id,
-    userId: r.user_id,
-    assignedPassword: decryptCredential(r.password_enc),
-    name: r.name,
-    classLevel: r.class_level,
-    monthlyFee: r.monthly_fee,
-    feeReminderDay: r.fee_reminder_day,
-    attendanceStatus: r.attendance_status || 'unmarked',
-    feeStatus: r.fee_status || 'unpaid',
-    feePaidAt: r.fee_paid_at || null,
-    createdAt: r.created_at,
-  }));
+    const [attRows, feeRows] = await Promise.all([
+      Attendance.find({ student_id: { $in: studentIds }, date }).lean(),
+      FeePayment.find({ student_id: { $in: studentIds }, month_key: monthKey }).lean(),
+    ]);
 
-  res.json({ students, date, monthKey });
-});
+    const attMap = new Map(attRows.map((a) => [String(a.student_id), a]));
+    const feeMap = new Map(feeRows.map((f) => [String(f.student_id), f]));
 
-app.post('/api/teacher/students', requireRole('teacher'), (req, res) => {
-  const { name, userId, password, classLevel, monthlyFee, feeReminderDay } = req.body || {};
-  const cleanName = String(name || '').trim();
-  const cleanUserId = String(userId || '').trim();
-  const cleanPass = String(password || '').trim();
-  const cls = Number(classLevel);
-  const fee = Number(monthlyFee ?? 0);
-  const remDay = Number(feeReminderDay ?? 23);
+    const students = rows.map((r) => {
+      const sid = String(r._id);
+      const att = attMap.get(sid);
+      const fee = feeMap.get(sid);
+      return {
+        id: sid,
+        userId: r.user_id,
+        assignedPassword: decryptCredential(r.password_enc),
+        name: r.name,
+        classLevel: r.class_level,
+        monthlyFee: r.monthly_fee,
+        feeReminderDay: r.fee_reminder_day,
+        attendanceStatus: att?.status || 'unmarked',
+        feeStatus: fee?.status || 'unpaid',
+        feePaidAt: fee?.paid_at || null,
+        createdAt: r.created_at,
+      };
+    });
 
-  if (!cleanName || !cleanUserId || !cleanPass) {
-    return res.status(400).json({ error: 'Name, User ID, and Password are required.' });
-  }
-  if (!Number.isInteger(cls) || cls < 1 || cls > 12) {
-    return res.status(400).json({ error: 'Class must be between 1 and 12.' });
-  }
-  if (Number.isNaN(fee) || fee < 0) {
-    return res.status(400).json({ error: 'Monthly fee must be a valid non-negative number.' });
-  }
-  if (!Number.isInteger(remDay) || remDay < 1 || remDay > 31) {
-    return res.status(400).json({ error: 'Fee reminder date must be between 1 and 31.' });
-  }
+    res.json({ students, date, monthKey });
+  })
+);
 
-  const existing = db
-    .prepare('SELECT id FROM users WHERE user_id = ? COLLATE NOCASE')
-    .get(cleanUserId);
-  if (existing) {
-    return res.status(409).json({ error: `User ID "${cleanUserId}" is already in use.` });
-  }
+app.post(
+  '/api/teacher/students',
+  requireRole('teacher'),
+  asyncHandler(async (req, res) => {
+    const { name, userId, password, classLevel, monthlyFee, feeReminderDay } = req.body || {};
+    const cleanName = String(name || '').trim();
+    const cleanUserId = String(userId || '').trim();
+    const cleanPass = String(password || '').trim();
+    const cls = Number(classLevel);
+    const fee = Number(monthlyFee ?? 0);
+    const remDay = Number(feeReminderDay ?? 23);
 
-  const result = db
-    .prepare(
-      `INSERT INTO users (user_id, password_hash, password_enc, role, name, class_level, monthly_fee, fee_reminder_day)
-       VALUES (?, ?, ?, 'student', ?, ?, ?, ?)`
-    )
-    .run(
-      cleanUserId,
-      hashPassword(cleanPass),
-      encryptCredential(cleanPass),
-      cleanName,
-      cls,
-      fee,
-      remDay
+    if (!cleanName || !cleanUserId || !cleanPass) {
+      return res.status(400).json({ error: 'Name, User ID, and Password are required.' });
+    }
+    if (!Number.isInteger(cls) || cls < 1 || cls > 12) {
+      return res.status(400).json({ error: 'Class must be between 1 and 12.' });
+    }
+    if (Number.isNaN(fee) || fee < 0) {
+      return res.status(400).json({ error: 'Monthly fee must be a valid non-negative number.' });
+    }
+    if (!Number.isInteger(remDay) || remDay < 1 || remDay > 31) {
+      return res.status(400).json({ error: 'Fee reminder date must be between 1 and 31.' });
+    }
+
+    const existing = await User.exists({ user_id_lower: cleanUserId.toLowerCase() });
+    if (existing) {
+      return res.status(409).json({ error: `User ID "${cleanUserId}" is already in use.` });
+    }
+
+    const student = await User.create({
+      user_id: cleanUserId,
+      user_id_lower: cleanUserId.toLowerCase(),
+      password_hash: hashPassword(cleanPass),
+      password_enc: encryptCredential(cleanPass),
+      role: 'student',
+      name: cleanName,
+      class_level: cls,
+      monthly_fee: fee,
+      fee_reminder_day: remDay,
+    });
+
+    const currentMonth = getMonthKey();
+    await FeePayment.updateOne(
+      { student_id: student._id, month_key: currentMonth },
+      { $setOnInsert: { student_id: student._id, month_key: currentMonth, amount: fee, status: 'unpaid' } },
+      { upsert: true }
     );
 
-  const studentId = Number(result.lastInsertRowid);
-  const currentMonth = getMonthKey();
-  db.prepare(
-    `INSERT OR IGNORE INTO fee_payments (student_id, month_key, amount, status)
-     VALUES (?, ?, ?, 'unpaid')`
-  ).run(studentId, currentMonth, fee);
+    res.status(201).json({
+      student: {
+        id: String(student._id),
+        userId: cleanUserId,
+        assignedPassword: cleanPass,
+        name: cleanName,
+        classLevel: cls,
+        monthlyFee: fee,
+        feeReminderDay: remDay,
+      },
+    });
+  })
+);
 
-  res.status(201).json({
-    student: {
-      id: studentId,
-      userId: cleanUserId,
-      assignedPassword: cleanPass,
-      name: cleanName,
-      classLevel: cls,
-      monthlyFee: fee,
-      feeReminderDay: remDay,
-    },
-  });
-});
+app.put(
+  '/api/teacher/students/:id',
+  requireRole('teacher'),
+  asyncHandler(async (req, res) => {
+    const id = req.params.id;
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(404).json({ error: 'Student not found.' });
+    }
+    const existing = await User.findOne({ _id: id, role: 'student' });
+    if (!existing) return res.status(404).json({ error: 'Student not found.' });
 
-app.put('/api/teacher/students/:id', requireRole('teacher'), (req, res) => {
-  const id = Number(req.params.id);
-  const existing = db.prepare("SELECT * FROM users WHERE id = ? AND role = 'student'").get(id);
-  if (!existing) return res.status(404).json({ error: 'Student not found.' });
+    const { name, userId, password, classLevel, monthlyFee, feeReminderDay } = req.body || {};
+    const nextName = name !== undefined ? String(name).trim() : existing.name;
+    const nextUserId = userId !== undefined ? String(userId).trim() : existing.user_id;
+    const nextCls = classLevel !== undefined ? Number(classLevel) : existing.class_level;
+    const nextFee = monthlyFee !== undefined ? Number(monthlyFee) : existing.monthly_fee;
+    const nextRemDay =
+      feeReminderDay !== undefined ? Number(feeReminderDay) : existing.fee_reminder_day;
 
-  const { name, userId, password, classLevel, monthlyFee, feeReminderDay } = req.body || {};
-  const nextName = name !== undefined ? String(name).trim() : existing.name;
-  const nextUserId = userId !== undefined ? String(userId).trim() : existing.user_id;
-  const nextCls = classLevel !== undefined ? Number(classLevel) : existing.class_level;
-  const nextFee = monthlyFee !== undefined ? Number(monthlyFee) : existing.monthly_fee;
-  const nextRemDay =
-    feeReminderDay !== undefined ? Number(feeReminderDay) : existing.fee_reminder_day;
+    if (!nextName || !nextUserId) {
+      return res.status(400).json({ error: 'Name and User ID cannot be empty.' });
+    }
+    if (!Number.isInteger(nextCls) || nextCls < 1 || nextCls > 12) {
+      return res.status(400).json({ error: 'Class must be between 1 and 12.' });
+    }
+    if (Number.isNaN(nextFee) || nextFee < 0) {
+      return res.status(400).json({ error: 'Monthly fee must be a valid non-negative number.' });
+    }
+    if (!Number.isInteger(nextRemDay) || nextRemDay < 1 || nextRemDay > 31) {
+      return res.status(400).json({ error: 'Fee reminder date must be between 1 and 31.' });
+    }
 
-  if (!nextName || !nextUserId) {
-    return res.status(400).json({ error: 'Name and User ID cannot be empty.' });
-  }
-  if (!Number.isInteger(nextCls) || nextCls < 1 || nextCls > 12) {
-    return res.status(400).json({ error: 'Class must be between 1 and 12.' });
-  }
-  if (Number.isNaN(nextFee) || nextFee < 0) {
-    return res.status(400).json({ error: 'Monthly fee must be a valid non-negative number.' });
-  }
-  if (!Number.isInteger(nextRemDay) || nextRemDay < 1 || nextRemDay > 31) {
-    return res.status(400).json({ error: 'Fee reminder date must be between 1 and 31.' });
-  }
+    const clash = await User.exists({
+      user_id_lower: nextUserId.toLowerCase(),
+      _id: { $ne: existing._id },
+    });
+    if (clash) {
+      return res.status(409).json({ error: `User ID "${nextUserId}" is already in use.` });
+    }
 
-  const clash = db
-    .prepare('SELECT id FROM users WHERE user_id = ? COLLATE NOCASE AND id != ?')
-    .get(nextUserId, id);
-  if (clash) {
-    return res.status(409).json({ error: `User ID "${nextUserId}" is already in use.` });
-  }
+    existing.user_id = nextUserId;
+    existing.user_id_lower = nextUserId.toLowerCase();
+    existing.name = nextName;
+    existing.class_level = nextCls;
+    existing.monthly_fee = nextFee;
+    existing.fee_reminder_day = nextRemDay;
 
-  let nextHash = existing.password_hash;
-  let nextEnc = existing.password_enc;
-  if (password && String(password).trim()) {
-    const cleanPass = String(password).trim();
-    nextHash = hashPassword(cleanPass);
-    nextEnc = encryptCredential(cleanPass);
-  }
+    if (password && String(password).trim()) {
+      const cleanPass = String(password).trim();
+      existing.password_hash = hashPassword(cleanPass);
+      existing.password_enc = encryptCredential(cleanPass);
+    }
 
-  db.prepare(
-    `UPDATE users
-     SET user_id = ?, password_hash = ?, password_enc = ?, name = ?, class_level = ?, monthly_fee = ?, fee_reminder_day = ?
-     WHERE id = ?`
-  ).run(nextUserId, nextHash, nextEnc, nextName, nextCls, nextFee, nextRemDay, id);
+    await existing.save();
 
-  // Sync current month unpaid fee amount if not paid yet
-  const currentMonth = getMonthKey();
-  db.prepare(
-    `UPDATE fee_payments SET amount = ?, updated_at = CURRENT_TIMESTAMP
-     WHERE student_id = ? AND month_key = ? AND status = 'unpaid'`
-  ).run(nextFee, id, currentMonth);
+    const currentMonth = getMonthKey();
+    await FeePayment.updateOne(
+      { student_id: existing._id, month_key: currentMonth, status: 'unpaid' },
+      { $set: { amount: nextFee } }
+    );
 
-  res.json({ ok: true });
-});
+    res.json({ ok: true });
+  })
+);
 
-app.delete('/api/teacher/students/:id', requireRole('teacher'), (req, res) => {
-  const id = Number(req.params.id);
-  const info = db.prepare("DELETE FROM users WHERE id = ? AND role = 'student'").run(id);
-  if (info.changes === 0) return res.status(404).json({ error: 'Student not found.' });
-  res.json({ ok: true });
-});
+app.delete(
+  '/api/teacher/students/:id',
+  requireRole('teacher'),
+  asyncHandler(async (req, res) => {
+    const id = req.params.id;
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(404).json({ error: 'Student not found.' });
+    }
+    const deleted = await User.findOneAndDelete({ _id: id, role: 'student' });
+    if (!deleted) return res.status(404).json({ error: 'Student not found.' });
 
-app.post('/api/teacher/attendance', requireRole('teacher'), (req, res) => {
-  const { studentId, classLevel, date, status } = req.body || {};
-  const targetDate = date ? String(date) : getTodayStr();
-  if (!['present', 'absent', 'holiday'].includes(status)) {
-    return res.status(400).json({ error: 'Invalid attendance status.' });
-  }
+    await Promise.all([
+      FeePayment.deleteMany({ student_id: id }),
+      Attendance.deleteMany({ student_id: id }),
+      HolidayRequest.deleteMany({ student_id: id }),
+      Message.deleteMany({ target_student_id: id }),
+      StudySession.deleteMany({ student_id: id }),
+      SaturdayTestMark.deleteMany({ student_id: id }),
+    ]);
 
-  const upsert = db.prepare(`
-    INSERT INTO attendance (student_id, date, status, marked_by, updated_at)
-    VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
-    ON CONFLICT(student_id, date)
-    DO UPDATE SET status = excluded.status, marked_by = excluded.marked_by, updated_at = CURRENT_TIMESTAMP
-  `);
+    res.json({ ok: true });
+  })
+);
 
-  if (studentId) {
-    upsert.run(Number(studentId), targetDate, status, req.user.id);
-  } else {
-    // Bulk update for classLevel or all students
-    let students;
-    if (classLevel && Number(classLevel) >= 1 && Number(classLevel) <= 12) {
-      students = db
-        .prepare("SELECT id FROM users WHERE role = 'student' AND class_level = ?")
-        .all(Number(classLevel));
+app.post(
+  '/api/teacher/attendance',
+  requireRole('teacher'),
+  asyncHandler(async (req, res) => {
+    const { studentId, classLevel, date, status } = req.body || {};
+    const targetDate = date ? String(date).trim() : getTodayStr();
+    if (!isValidYMD(targetDate)) {
+      return res.status(400).json({ error: 'Invalid date format (expected YYYY-MM-DD).' });
+    }
+    if (!['present', 'absent', 'holiday'].includes(status)) {
+      return res.status(400).json({ error: 'Invalid attendance status.' });
+    }
+
+    if (studentId) {
+      if (!mongoose.isValidObjectId(studentId)) {
+        return res.status(404).json({ error: 'Student not found.' });
+      }
+      const studentExists = await User.exists({ _id: studentId, role: 'student' });
+      if (!studentExists) {
+        return res.status(404).json({ error: 'Student not found.' });
+      }
+      await Attendance.findOneAndUpdate(
+        { student_id: studentId, date: targetDate },
+        { $set: { status, marked_by: req.user._id } },
+        { upsert: true }
+      );
     } else {
-      students = db.prepare("SELECT id FROM users WHERE role = 'student'").all();
+      const parsedClass = parseClassLevel(classLevel);
+      const filter = { role: 'student' };
+      if (parsedClass) {
+        filter.class_level = parsedClass;
+      }
+      const students = await User.find(filter).select('_id').lean();
+      if (students.length > 0) {
+        await Attendance.bulkWrite(
+          students.map((s) => ({
+            updateOne: {
+              filter: { student_id: s._id, date: targetDate },
+              update: { $set: { status, marked_by: req.user._id } },
+              upsert: true,
+            },
+          }))
+        );
+      }
     }
-    for (const s of students) {
-      upsert.run(s.id, targetDate, status, req.user.id);
+
+    res.json({ ok: true, date: targetDate, status });
+  })
+);
+
+app.post(
+  '/api/teacher/attendance/mark-remaining-present',
+  requireRole('teacher'),
+  asyncHandler(async (req, res) => {
+    const { classLevel, date } = req.body || {};
+    const targetDate = date ? String(date).trim() : getTodayStr();
+    if (!isValidYMD(targetDate)) {
+      return res.status(400).json({ error: 'Invalid date format (expected YYYY-MM-DD).' });
     }
-  }
-  res.json({ ok: true, date: targetDate, status });
-});
 
-app.post('/api/teacher/attendance/mark-remaining-present', requireRole('teacher'), (req, res) => {
-  const { classLevel, date } = req.body || {};
-  const targetDate = date ? String(date) : getTodayStr();
-
-  let students;
-  if (classLevel && Number(classLevel) >= 1 && Number(classLevel) <= 12) {
-    students = db
-      .prepare("SELECT id FROM users WHERE role = 'student' AND class_level = ?")
-      .all(Number(classLevel));
-  } else {
-    students = db.prepare("SELECT id FROM users WHERE role = 'student'").all();
-  }
-
-  const insertIgnore = db.prepare(`
-    INSERT OR IGNORE INTO attendance (student_id, date, status, marked_by)
-    VALUES (?, ?, 'present', ?)
-  `);
-  for (const s of students) {
-    insertIgnore.run(s.id, targetDate, req.user.id);
-  }
-  res.json({ ok: true, date: targetDate });
-});
-
-app.get('/api/teacher/fees', requireRole('teacher'), (req, res) => {
-  const monthKey = req.query.month ? String(req.query.month) : getMonthKey();
-  const classLevel = req.query.classLevel ? Number(req.query.classLevel) : null;
-
-  let sql = `
-    SELECT u.id, u.user_id, u.name, u.class_level, u.monthly_fee, u.fee_reminder_day,
-      COALESCE(fp.status, 'unpaid') AS fee_status,
-      COALESCE(fp.amount, u.monthly_fee) AS fee_amount,
-      fp.paid_at
-    FROM users u
-    LEFT JOIN fee_payments fp ON fp.student_id = u.id AND fp.month_key = ?
-    WHERE u.role = 'student'
-  `;
-  const params = [monthKey];
-  if (classLevel && classLevel >= 1 && classLevel <= 12) {
-    sql += ' AND u.class_level = ?';
-    params.push(classLevel);
-  }
-  sql += ' ORDER BY u.class_level ASC, u.name ASC';
-
-  const rows = db.prepare(sql).all(...params);
-  const paid = [];
-  const unpaid = [];
-  let totalCollected = 0;
-  let totalPending = 0;
-
-  for (const r of rows) {
-    const item = {
-      id: r.id,
-      userId: r.user_id,
-      name: r.name,
-      classLevel: r.class_level,
-      amount: r.fee_amount,
-      feeReminderDay: r.fee_reminder_day,
-      status: r.fee_status,
-      paidAt: r.paid_at,
-    };
-    if (r.fee_status === 'paid') {
-      paid.push(item);
-      totalCollected += Number(r.fee_amount || 0);
-    } else {
-      unpaid.push(item);
-      totalPending += Number(r.fee_amount || 0);
+    const parsedClass = parseClassLevel(classLevel);
+    const filter = { role: 'student' };
+    if (parsedClass) {
+      filter.class_level = parsedClass;
     }
-  }
+    const students = await User.find(filter).select('_id').lean();
 
-  res.json({
-    monthKey,
-    paid,
-    unpaid,
-    summary: {
-      totalExpected: totalCollected + totalPending,
-      totalCollected,
-      totalPending,
-      paidCount: paid.length,
-      unpaidCount: unpaid.length,
-      totalStudents: rows.length,
-    },
-  });
-});
-
-app.post('/api/teacher/fees/toggle', requireRole('teacher'), (req, res) => {
-  const { studentId, monthKey, status } = req.body || {};
-  const mKey = monthKey ? String(monthKey) : getMonthKey();
-  if (!studentId || !['paid', 'unpaid'].includes(status)) {
-    return res.status(400).json({ error: 'studentId and valid status (paid/unpaid) required.' });
-  }
-  const student = db
-    .prepare("SELECT id, monthly_fee FROM users WHERE id = ? AND role = 'student'")
-    .get(Number(studentId));
-  if (!student) return res.status(404).json({ error: 'Student not found.' });
-
-  const paidAt = status === 'paid' ? new Date().toISOString() : null;
-  db.prepare(
-    `INSERT INTO fee_payments (student_id, month_key, amount, status, paid_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-     ON CONFLICT(student_id, month_key)
-     DO UPDATE SET status = excluded.status, amount = excluded.amount, paid_at = excluded.paid_at, updated_at = CURRENT_TIMESTAMP`
-  ).run(student.id, mKey, student.monthly_fee, status, paidAt);
-
-  res.json({ ok: true, status, paidAt });
-});
-
-app.get('/api/teacher/holidays', requireRole('teacher'), (_req, res) => {
-  const rows = db
-    .prepare(
-      `SELECT hr.*, u.name AS student_name, u.user_id AS student_user_id, u.class_level
-       FROM holiday_requests hr
-       JOIN users u ON u.id = hr.student_id
-       ORDER BY CASE hr.status WHEN 'pending' THEN 0 ELSE 1 END, hr.created_at DESC`
-    )
-    .all();
-
-  res.json({
-    requests: rows.map((r) => ({
-      id: r.id,
-      studentId: r.student_id,
-      studentName: r.student_name,
-      studentUserId: r.student_user_id,
-      classLevel: r.class_level,
-      holidayDate: r.holiday_date,
-      reason: r.reason,
-      status: r.status,
-      teacherNote: r.teacher_note,
-      createdAt: r.created_at,
-      decidedAt: r.decided_at,
-    })),
-  });
-});
-
-app.post('/api/teacher/holidays/:id/decide', requireRole('teacher'), (req, res) => {
-  const id = Number(req.params.id);
-  const { decision, teacherNote } = req.body || {};
-  if (!['approved', 'denied'].includes(decision)) {
-    return res.status(400).json({ error: 'Decision must be approved or denied.' });
-  }
-
-  const reqRow = db.prepare('SELECT * FROM holiday_requests WHERE id = ?').get(id);
-  if (!reqRow) return res.status(404).json({ error: 'Holiday request not found.' });
-
-  const decidedAt = new Date().toISOString();
-  db.prepare(
-    `UPDATE holiday_requests
-     SET status = ?, teacher_note = ?, decided_at = ?
-     WHERE id = ?`
-  ).run(decision, String(teacherNote || '').trim(), decidedAt, id);
-
-  res.json({ ok: true, decision, decidedAt });
-});
-
-app.get('/api/teacher/messages', requireRole('teacher'), (_req, res) => {
-  const rows = db
-    .prepare(
-      `SELECT m.*, u.name AS target_student_name, u.user_id AS target_student_user_id
-       FROM messages m
-       LEFT JOIN users u ON u.id = m.target_student_id
-       ORDER BY m.created_at DESC`
-    )
-    .all();
-  res.json({
-    messages: rows.map((m) => ({
-      id: m.id,
-      targetType: m.target_type,
-      targetClass: m.target_class,
-      targetStudentId: m.target_student_id,
-      targetStudentName: m.target_student_name,
-      targetStudentUserId: m.target_student_user_id,
-      title: m.title,
-      body: m.body,
-      createdAt: m.created_at,
-    })),
-  });
-});
-
-app.post('/api/teacher/messages', requireRole('teacher'), (req, res) => {
-  const { targetType, targetClass, targetStudentId, title, body } = req.body || {};
-  if (!['all', 'class', 'student'].includes(targetType)) {
-    return res.status(400).json({ error: 'Invalid target type.' });
-  }
-  const cleanTitle = String(title || '').trim();
-  const cleanBody = String(body || '').trim();
-  if (!cleanTitle || !cleanBody) {
-    return res.status(400).json({ error: 'Title and message body are required.' });
-  }
-
-  let cls = null;
-  let stuId = null;
-  if (targetType === 'class') {
-    cls = Number(targetClass);
-    if (!Number.isInteger(cls) || cls < 1 || cls > 12) {
-      return res.status(400).json({ error: 'Please select a valid class (1–12).' });
+    if (students.length > 0) {
+      await Attendance.bulkWrite(
+        students.map((s) => ({
+          updateOne: {
+            filter: { student_id: s._id, date: targetDate },
+            update: {
+              $setOnInsert: {
+                student_id: s._id,
+                date: targetDate,
+                status: 'present',
+                marked_by: req.user._id,
+              },
+            },
+            upsert: true,
+          },
+        }))
+      );
     }
-  } else if (targetType === 'student') {
-    stuId = Number(targetStudentId);
-    const exists = db.prepare("SELECT id FROM users WHERE id = ? AND role = 'student'").get(stuId);
-    if (!exists) return res.status(404).json({ error: 'Target student not found.' });
-  }
 
-  const info = db
-    .prepare(
-      `INSERT INTO messages (sender_id, target_type, target_class, target_student_id, title, body)
-       VALUES (?, ?, ?, ?, ?, ?)`
-    )
-    .run(req.user.id, targetType, cls, stuId, cleanTitle, cleanBody);
+    res.json({ ok: true, date: targetDate });
+  })
+);
 
-  res.status(201).json({ id: Number(info.lastInsertRowid) });
-});
+app.get(
+  '/api/teacher/fees',
+  requireRole('teacher'),
+  asyncHandler(async (req, res) => {
+    const monthKey = req.query.month ? String(req.query.month).trim() : getMonthKey();
+    const classLevel = parseClassLevel(req.query.classLevel);
+    if (!isValidMonthKey(monthKey)) {
+      return res.status(400).json({ error: 'Invalid month format (expected YYYY-MM).' });
+    }
 
-app.delete('/api/teacher/messages/:id', requireRole('teacher'), (req, res) => {
-  const id = Number(req.params.id);
-  const info = db.prepare('DELETE FROM messages WHERE id = ?').run(id);
-  if (info.changes === 0) return res.status(404).json({ error: 'Message not found.' });
-  res.json({ ok: true });
-});
+    const filter = { role: 'student' };
+    if (classLevel) {
+      filter.class_level = classLevel;
+    }
+
+    const rows = await User.find(filter).sort({ class_level: 1, name: 1 }).lean();
+    const studentIds = rows.map((r) => r._id);
+    const feeRows = await FeePayment.find({
+      student_id: { $in: studentIds },
+      month_key: monthKey,
+    }).lean();
+    const feeMap = new Map(feeRows.map((f) => [String(f.student_id), f]));
+
+    const paid = [];
+    const unpaid = [];
+    let totalCollected = 0;
+    let totalPending = 0;
+
+    for (const r of rows) {
+      const fp = feeMap.get(String(r._id));
+      const feeStatus = fp?.status || 'unpaid';
+      const feeAmount = fp?.amount ?? r.monthly_fee;
+      const item = {
+        id: String(r._id),
+        userId: r.user_id,
+        name: r.name,
+        classLevel: r.class_level,
+        amount: feeAmount,
+        feeReminderDay: r.fee_reminder_day,
+        status: feeStatus,
+        paidAt: fp?.paid_at || null,
+      };
+      if (feeStatus === 'paid') {
+        paid.push(item);
+        totalCollected += Number(feeAmount || 0);
+      } else {
+        unpaid.push(item);
+        totalPending += Number(feeAmount || 0);
+      }
+    }
+
+    res.json({
+      monthKey,
+      paid,
+      unpaid,
+      summary: {
+        totalExpected: totalCollected + totalPending,
+        totalCollected,
+        totalPending,
+        paidCount: paid.length,
+        unpaidCount: unpaid.length,
+        totalStudents: rows.length,
+      },
+    });
+  })
+);
+
+app.post(
+  '/api/teacher/fees/toggle',
+  requireRole('teacher'),
+  asyncHandler(async (req, res) => {
+    const { studentId, monthKey, status } = req.body || {};
+    const mKey = monthKey ? String(monthKey).trim() : getMonthKey();
+    if (!isValidMonthKey(mKey)) {
+      return res.status(400).json({ error: 'Invalid month format (expected YYYY-MM).' });
+    }
+    if (!studentId || !['paid', 'unpaid'].includes(status)) {
+      return res.status(400).json({ error: 'studentId and valid status (paid/unpaid) required.' });
+    }
+    if (!mongoose.isValidObjectId(studentId)) {
+      return res.status(404).json({ error: 'Student not found.' });
+    }
+
+    const student = await User.findOne({ _id: studentId, role: 'student' })
+      .select('_id monthly_fee')
+      .lean();
+    if (!student) return res.status(404).json({ error: 'Student not found.' });
+
+    const paidAt = status === 'paid' ? new Date().toISOString() : null;
+    await FeePayment.findOneAndUpdate(
+      { student_id: student._id, month_key: mKey },
+      { $set: { amount: student.monthly_fee, status, paid_at: paidAt } },
+      { upsert: true }
+    );
+
+    res.json({ ok: true, status, paidAt });
+  })
+);
+
+app.get(
+  '/api/teacher/holidays',
+  requireRole('teacher'),
+  asyncHandler(async (_req, res) => {
+    const rows = await HolidayRequest.find()
+      .populate('student_id', 'name user_id class_level')
+      .sort({ created_at: -1 })
+      .lean();
+
+    rows.sort((a, b) => {
+      const aPending = a.status === 'pending' ? 0 : 1;
+      const bPending = b.status === 'pending' ? 0 : 1;
+      if (aPending !== bPending) return aPending - bPending;
+      return new Date(b.created_at) - new Date(a.created_at);
+    });
+
+    res.json({
+      requests: rows
+        .filter((r) => r.student_id)
+        .map((r) => ({
+          id: String(r._id),
+          studentId: String(r.student_id._id),
+          studentName: r.student_id.name,
+          studentUserId: r.student_id.user_id,
+          classLevel: r.student_id.class_level,
+          holidayDate: r.holiday_date,
+          reason: r.reason,
+          status: r.status,
+          teacherNote: r.teacher_note,
+          createdAt: r.created_at,
+          decidedAt: r.decided_at,
+        })),
+    });
+  })
+);
+
+app.post(
+  '/api/teacher/holidays/:id/decide',
+  requireRole('teacher'),
+  asyncHandler(async (req, res) => {
+    const id = req.params.id;
+    const { decision, teacherNote } = req.body || {};
+    if (!['approved', 'denied'].includes(decision)) {
+      return res.status(400).json({ error: 'Decision must be approved or denied.' });
+    }
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(404).json({ error: 'Holiday request not found.' });
+    }
+
+    const decidedAt = new Date().toISOString();
+    const updated = await HolidayRequest.findByIdAndUpdate(
+      id,
+      {
+        $set: {
+          status: decision,
+          teacher_note: String(teacherNote || '').trim(),
+          decided_at: decidedAt,
+        },
+      },
+      { new: true }
+    );
+    if (!updated) return res.status(404).json({ error: 'Holiday request not found.' });
+
+    res.json({ ok: true, decision, decidedAt });
+  })
+);
+
+app.get(
+  '/api/teacher/messages',
+  requireRole('teacher'),
+  asyncHandler(async (_req, res) => {
+    const rows = await Message.find()
+      .populate('target_student_id', 'name user_id')
+      .sort({ created_at: -1 })
+      .lean();
+
+    res.json({
+      messages: rows.map((m) => ({
+        id: String(m._id),
+        targetType: m.target_type,
+        targetClass: m.target_class,
+        targetStudentId: m.target_student_id ? String(m.target_student_id._id) : null,
+        targetStudentName: m.target_student_id?.name || null,
+        targetStudentUserId: m.target_student_id?.user_id || null,
+        title: m.title,
+        body: m.body,
+        createdAt: m.created_at,
+      })),
+    });
+  })
+);
+
+app.post(
+  '/api/teacher/messages',
+  requireRole('teacher'),
+  asyncHandler(async (req, res) => {
+    const { targetType, targetClass, targetStudentId, title, body } = req.body || {};
+    if (!['all', 'class', 'student'].includes(targetType)) {
+      return res.status(400).json({ error: 'Invalid target type.' });
+    }
+    const cleanTitle = String(title || '').trim();
+    const cleanBody = String(body || '').trim();
+    if (!cleanTitle || !cleanBody) {
+      return res.status(400).json({ error: 'Title and message body are required.' });
+    }
+
+    let cls = null;
+    let stuId = null;
+    if (targetType === 'class') {
+      cls = Number(targetClass);
+      if (!Number.isInteger(cls) || cls < 1 || cls > 12) {
+        return res.status(400).json({ error: 'Please select a valid class (1–12).' });
+      }
+    } else if (targetType === 'student') {
+      if (!mongoose.isValidObjectId(targetStudentId)) {
+        return res.status(404).json({ error: 'Target student not found.' });
+      }
+      const exists = await User.exists({ _id: targetStudentId, role: 'student' });
+      if (!exists) return res.status(404).json({ error: 'Target student not found.' });
+      stuId = targetStudentId;
+    }
+
+    const msg = await Message.create({
+      sender_id: req.user._id,
+      target_type: targetType,
+      target_class: cls,
+      target_student_id: stuId,
+      title: cleanTitle,
+      body: cleanBody,
+    });
+
+    res.status(201).json({ id: String(msg._id) });
+  })
+);
+
+app.delete(
+  '/api/teacher/messages/:id',
+  requireRole('teacher'),
+  asyncHandler(async (req, res) => {
+    const id = req.params.id;
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(404).json({ error: 'Message not found.' });
+    }
+    const deleted = await Message.findByIdAndDelete(id);
+    if (!deleted) return res.status(404).json({ error: 'Message not found.' });
+    res.json({ ok: true });
+  })
+);
 
 // ==================== SATURDAY TEST MARKS (TEACHER) ====================
-app.get('/api/teacher/test-marks', requireRole('teacher'), (req, res) => {
-  const now = new Date();
-  const lastFridayDate = getLastFridayStr(now);
-  const defaultSaturdayDate = getDefaultSaturdayDateStr(now);
-  const testDate = req.query.testDate ? String(req.query.testDate) : defaultSaturdayDate;
-  const classLevel = req.query.classLevel ? Number(req.query.classLevel) : null;
-  const search = req.query.search ? String(req.query.search).trim().toLowerCase() : '';
-
-  let studentSql = `
-    SELECT u.id, u.user_id, u.name, u.class_level
-    FROM users u
-    WHERE u.role = 'student'
-  `;
-  const params = [];
-  if (classLevel && classLevel >= 1 && classLevel <= 12) {
-    studentSql += ' AND u.class_level = ?';
-    params.push(classLevel);
-  }
-  if (search) {
-    studentSql += ' AND (LOWER(u.name) LIKE ? OR LOWER(u.user_id) LIKE ?)';
-    params.push(`%${search}%`, `%${search}%`);
-  }
-  studentSql += ' ORDER BY u.class_level ASC, u.name ASC';
-  const students = db.prepare(studentSql).all(...params);
-
-  // Marks for the active cycle (since last Friday) or matching selected testDate
-  let marksSql = `
-    SELECT stm.*, u.name AS student_name, u.user_id AS student_user_id, u.class_level
-    FROM saturday_test_marks stm
-    JOIN users u ON u.id = stm.student_id
-    WHERE stm.test_date >= ?
-  `;
-  const mParams = [lastFridayDate];
-  if (classLevel && classLevel >= 1 && classLevel <= 12) {
-    marksSql += ' AND u.class_level = ?';
-    mParams.push(classLevel);
-  }
-  marksSql += ' ORDER BY stm.test_date DESC, u.class_level ASC, u.name ASC';
-  const activeMarks = db.prepare(marksSql).all(...mParams);
-
-  const selectedDateMarks = db
-    .prepare('SELECT * FROM saturday_test_marks WHERE test_date = ?')
-    .all(testDate);
-  const byStudentId = new Map();
-  for (const m of selectedDateMarks) {
-    byStudentId.set(m.student_id, m);
-  }
-
-  res.json({
-    testDate,
-    defaultSaturdayDate,
-    lastFridayDate,
-    isFriday: now.getDay() === 5,
-    students: students.map((s) => {
-      const m = byStudentId.get(s.id);
-      return {
-        id: s.id,
-        userId: s.user_id,
-        name: s.name,
-        classLevel: s.class_level,
-        mark: m
-          ? {
-              id: m.id,
-              testDate: m.test_date,
-              subject: m.subject,
-              marksObtained: m.marks_obtained,
-              maxMarks: m.max_marks,
-              remarks: m.remarks,
-            }
-          : null,
-      };
-    }),
-    activeMarks: activeMarks.map((m) => ({
-      id: m.id,
-      studentId: m.student_id,
-      studentName: m.student_name,
-      studentUserId: m.student_user_id,
-      classLevel: m.class_level,
-      testDate: m.test_date,
-      subject: m.subject,
-      marksObtained: m.marks_obtained,
-      maxMarks: m.max_marks,
-      remarks: m.remarks,
-    })),
-  });
-});
-
-app.post('/api/teacher/test-marks', requireRole('teacher'), (req, res) => {
-  const { studentId, testDate, subject, marksObtained, maxMarks, remarks, entries } = req.body || {};
-  const cleanDate = String(testDate || getDefaultSaturdayDateStr()).trim();
-  const cleanSubject = String(subject || 'Saturday Weekly Test').trim();
-  const total = Number(maxMarks ?? 100);
-
-  if (!Number.isFinite(total) || total <= 0) {
-    return res.status(400).json({ error: 'Max marks must be greater than 0.' });
-  }
-
-  const upsert = db.prepare(`
-    INSERT INTO saturday_test_marks (student_id, test_date, subject, marks_obtained, max_marks, remarks, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-    ON CONFLICT(student_id, test_date, subject)
-    DO UPDATE SET marks_obtained = excluded.marks_obtained, max_marks = excluded.max_marks, remarks = excluded.remarks, updated_at = CURRENT_TIMESTAMP
-  `);
-
-  if (Array.isArray(entries)) {
-    let saved = 0;
-    for (const item of entries) {
-      if (item.marksObtained === '' || item.marksObtained === null || item.marksObtained === undefined) {
-        continue;
-      }
-      const val = Number(item.marksObtained);
-      if (!Number.isFinite(val) || val < 0) continue;
-      upsert.run(
-        Number(item.studentId),
-        cleanDate,
-        cleanSubject,
-        val,
-        total,
-        String(item.remarks || '').trim()
-      );
-      saved++;
+app.get(
+  '/api/teacher/test-marks',
+  requireRole('teacher'),
+  asyncHandler(async (req, res) => {
+    const now = new Date();
+    const lastFridayDate = getLastFridayStr(now);
+    const defaultSaturdayDate = getDefaultSaturdayDateStr(now);
+    const testDate = req.query.testDate ? String(req.query.testDate).trim() : defaultSaturdayDate;
+    const classLevel = parseClassLevel(req.query.classLevel);
+    const search = req.query.search ? String(req.query.search).trim() : '';
+    if (!isValidYMD(testDate)) {
+      return res.status(400).json({ error: 'Invalid testDate format (expected YYYY-MM-DD).' });
     }
-    return res.json({ ok: true, saved });
-  }
 
-  const val = Number(marksObtained);
-  if (!studentId || !Number.isFinite(val) || val < 0) {
-    return res.status(400).json({ error: 'Valid studentId and non-negative marks are required.' });
-  }
+    const studentFilter = { role: 'student' };
+    if (classLevel) {
+      studentFilter.class_level = classLevel;
+    }
+    if (search) {
+      const safe = escapeRegex(search);
+      studentFilter.$or = [
+        { name: { $regex: safe, $options: 'i' } },
+        { user_id: { $regex: safe, $options: 'i' } },
+      ];
+    }
 
-  upsert.run(Number(studentId), cleanDate, cleanSubject, val, total, String(remarks || '').trim());
-  res.json({ ok: true });
-});
+    const [students, rawActiveMarks, selectedDateMarks] = await Promise.all([
+      User.find(studentFilter).select('_id user_id name class_level').sort({ class_level: 1, name: 1 }).lean(),
+      SaturdayTestMark.find({ test_date: { $gte: lastFridayDate } })
+        .populate('student_id', 'name user_id class_level')
+        .lean(),
+      SaturdayTestMark.find({ test_date: testDate }).lean(),
+    ]);
 
-app.delete('/api/teacher/test-marks/:id', requireRole('teacher'), (req, res) => {
-  const id = Number(req.params.id);
-  const info = db.prepare('DELETE FROM saturday_test_marks WHERE id = ?').run(id);
-  if (info.changes === 0) return res.status(404).json({ error: 'Test mark not found.' });
-  res.json({ ok: true });
-});
+    const filteredActiveMarks = rawActiveMarks
+      .filter((m) => {
+        if (!m.student_id) return false;
+        if (classLevel && classLevel >= 1 && classLevel <= 12) {
+          return m.student_id.class_level === classLevel;
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        if (a.test_date !== b.test_date) return b.test_date.localeCompare(a.test_date);
+        if (a.student_id.class_level !== b.student_id.class_level) {
+          return a.student_id.class_level - b.student_id.class_level;
+        }
+        return a.student_id.name.localeCompare(b.student_id.name);
+      });
 
-app.post('/api/teacher/test-marks/clear-current', requireRole('teacher'), (_req, res) => {
-  const lastFridayDate = getLastFridayStr(new Date());
-  const info = db.prepare('DELETE FROM saturday_test_marks WHERE test_date >= ?').run(lastFridayDate);
-  res.json({ ok: true, cleared: info.changes });
-});
+    const byStudentId = new Map(selectedDateMarks.map((m) => [String(m.student_id), m]));
+
+    res.json({
+      testDate,
+      defaultSaturdayDate,
+      lastFridayDate,
+      isFriday: now.getDay() === 5,
+      students: students.map((s) => {
+        const m = byStudentId.get(String(s._id));
+        return {
+          id: String(s._id),
+          userId: s.user_id,
+          name: s.name,
+          classLevel: s.class_level,
+          mark: m
+            ? {
+                id: String(m._id),
+                testDate: m.test_date,
+                subject: m.subject,
+                marksObtained: m.marks_obtained,
+                maxMarks: m.max_marks,
+                remarks: m.remarks,
+              }
+            : null,
+        };
+      }),
+      activeMarks: filteredActiveMarks.map((m) => ({
+        id: String(m._id),
+        studentId: String(m.student_id._id),
+        studentName: m.student_id.name,
+        studentUserId: m.student_id.user_id,
+        classLevel: m.student_id.class_level,
+        testDate: m.test_date,
+        subject: m.subject,
+        marksObtained: m.marks_obtained,
+        maxMarks: m.max_marks,
+        remarks: m.remarks,
+      })),
+    });
+  })
+);
+
+app.post(
+  '/api/teacher/test-marks',
+  requireRole('teacher'),
+  asyncHandler(async (req, res) => {
+    const { studentId, testDate, subject, marksObtained, maxMarks, remarks, entries } = req.body || {};
+    const cleanDate = String(testDate || getDefaultSaturdayDateStr()).trim();
+    const cleanSubject = String(subject || 'Saturday Weekly Test').trim();
+    const total = Number(maxMarks ?? 100);
+
+    if (!isValidYMD(cleanDate)) {
+      return res.status(400).json({ error: 'Invalid testDate format (expected YYYY-MM-DD).' });
+    }
+    if (!cleanSubject) {
+      return res.status(400).json({ error: 'Subject cannot be empty.' });
+    }
+    if (!Number.isFinite(total) || total <= 0) {
+      return res.status(400).json({ error: 'Max marks must be greater than 0.' });
+    }
+
+    if (Array.isArray(entries)) {
+      const candidateIds = entries
+        .filter((item) => mongoose.isValidObjectId(item?.studentId))
+        .map((item) => item.studentId);
+      const validStudents = await User.find({
+        _id: { $in: candidateIds },
+        role: 'student',
+      })
+        .select('_id')
+        .lean();
+      const validIdSet = new Set(validStudents.map((s) => String(s._id)));
+
+      const ops = [];
+      for (const item of entries) {
+        if (
+          !item ||
+          !validIdSet.has(String(item.studentId)) ||
+          item.marksObtained === '' ||
+          item.marksObtained === null ||
+          item.marksObtained === undefined
+        ) {
+          continue;
+        }
+        const val = Number(item.marksObtained);
+        if (!Number.isFinite(val) || val < 0) continue;
+        ops.push({
+          updateOne: {
+            filter: { student_id: item.studentId, test_date: cleanDate, subject: cleanSubject },
+            update: {
+              $set: {
+                marks_obtained: val,
+                max_marks: total,
+                remarks: String(item.remarks || '').trim(),
+              },
+            },
+            upsert: true,
+          },
+        });
+      }
+      if (ops.length > 0) {
+        await SaturdayTestMark.bulkWrite(ops);
+      }
+      return res.json({ ok: true, saved: ops.length });
+    }
+
+    const val = Number(marksObtained);
+    if (!mongoose.isValidObjectId(studentId) || !Number.isFinite(val) || val < 0) {
+      return res.status(400).json({ error: 'Valid studentId and non-negative marks are required.' });
+    }
+    const studentExists = await User.exists({ _id: studentId, role: 'student' });
+    if (!studentExists) {
+      return res.status(404).json({ error: 'Student not found.' });
+    }
+
+    await SaturdayTestMark.findOneAndUpdate(
+      { student_id: studentId, test_date: cleanDate, subject: cleanSubject },
+      {
+        $set: {
+          marks_obtained: val,
+          max_marks: total,
+          remarks: String(remarks || '').trim(),
+        },
+      },
+      { upsert: true }
+    );
+    res.json({ ok: true });
+  })
+);
+
+app.delete(
+  '/api/teacher/test-marks/:id',
+  requireRole('teacher'),
+  asyncHandler(async (req, res) => {
+    const id = req.params.id;
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(404).json({ error: 'Test mark not found.' });
+    }
+    const deleted = await SaturdayTestMark.findByIdAndDelete(id);
+    if (!deleted) return res.status(404).json({ error: 'Test mark not found.' });
+    res.json({ ok: true });
+  })
+);
+
+app.post(
+  '/api/teacher/test-marks/clear-current',
+  requireRole('teacher'),
+  asyncHandler(async (_req, res) => {
+    const lastFridayDate = getLastFridayStr(new Date());
+    const info = await SaturdayTestMark.deleteMany({ test_date: { $gte: lastFridayDate } });
+    res.json({ ok: true, cleared: info.deletedCount || 0 });
+  })
+);
 
 // ==================== STUDENT PORTAL ROUTES ====================
-function buildStudentDashboard(student) {
+async function buildStudentDashboard(student) {
   const now = new Date();
   const currentMonthKey = getMonthKey(now);
   const prevMonthDate = new Date(now.getFullYear(), now.getMonth() - 1, 1);
   const prevMonthKey = getMonthKey(prevMonthDate);
 
-  // Fee status & monthly reminder
-  const currentFeeRow = db
-    .prepare('SELECT * FROM fee_payments WHERE student_id = ? AND month_key = ?')
-    .get(student.id, currentMonthKey);
+  const prevMonthStart = `${prevMonthKey}-01`;
+  const currentMonthEnd = `${currentMonthKey}-31`;
+  const isFriday = now.getDay() === 5;
+  const lastFridayDate = getLastFridayStr(now);
+  const nextSaturdayDate = getDefaultSaturdayDateStr(now);
+
+  const [
+    currentFeeRow,
+    feeHistory,
+    attendanceRows,
+    allAttendanceRows,
+    holidayRows,
+    messageRows,
+    studySessions,
+    studyTotals,
+    saturdayMarkRows,
+  ] = await Promise.all([
+    FeePayment.findOne({ student_id: student._id, month_key: currentMonthKey }).lean(),
+    FeePayment.find({ student_id: student._id })
+      .select('month_key amount status paid_at -_id')
+      .sort({ month_key: -1 })
+      .limit(6)
+      .lean(),
+    Attendance.find({
+      student_id: student._id,
+      date: { $gte: prevMonthStart, $lte: currentMonthEnd },
+    })
+      .select('date status -_id')
+      .sort({ date: 1 })
+      .lean(),
+    Attendance.find({ student_id: student._id }).select('status -_id').lean(),
+    HolidayRequest.find({ student_id: student._id }).sort({ created_at: -1 }).lean(),
+    Message.find({
+      $or: [
+        { target_type: 'all' },
+        { target_type: 'class', target_class: student.class_level },
+        { target_type: 'student', target_student_id: student._id },
+      ],
+    })
+      .populate('sender_id', 'name')
+      .sort({ created_at: -1 })
+      .lean(),
+    StudySession.find({ student_id: student._id })
+      .sort({ completed_at: -1 })
+      .limit(10)
+      .lean(),
+    StudySession.aggregate([
+      { $match: { student_id: new mongoose.Types.ObjectId(String(student._id)) } },
+      { $group: { _id: null, total_mins: { $sum: '$minutes' } } },
+    ]),
+    isFriday
+      ? Promise.resolve([])
+      : SaturdayTestMark.find({
+          student_id: student._id,
+          test_date: { $gte: lastFridayDate },
+        })
+          .sort({ test_date: -1, _id: -1 })
+          .lean(),
+  ]);
 
   const feeStatus = currentFeeRow ? currentFeeRow.status : 'unpaid';
   const feeAmount = currentFeeRow ? currentFeeRow.amount : student.monthly_fee;
@@ -883,84 +1211,14 @@ function buildStudentDashboard(student) {
     reminderState = 'upcoming';
   }
 
-  const feeHistory = db
-    .prepare(
-      'SELECT month_key, amount, status, paid_at FROM fee_payments WHERE student_id = ? ORDER BY month_key DESC LIMIT 6'
-    )
-    .all(student.id);
-
-  // Attendance for previous month and current month
-  const prevMonthStart = `${prevMonthKey}-01`;
-  const currentMonthEnd = `${currentMonthKey}-31`;
-  const attendanceRows = db
-    .prepare(
-      `SELECT date, status FROM attendance
-       WHERE student_id = ? AND date >= ? AND date <= ?
-       ORDER BY date ASC`
-    )
-    .all(student.id, prevMonthStart, currentMonthEnd);
-
-  const allAttendanceStats = db
-    .prepare(
-      `SELECT
-        SUM(CASE WHEN status = 'present' THEN 1 ELSE 0 END) AS present_total,
-        SUM(CASE WHEN status = 'absent' THEN 1 ELSE 0 END) AS absent_total,
-        SUM(CASE WHEN status = 'holiday' THEN 1 ELSE 0 END) AS holiday_total
-       FROM attendance WHERE student_id = ?`
-    )
-    .get(student.id);
-
-  // Holiday requests
-  const holidayRows = db
-    .prepare(
-      `SELECT id, holiday_date, reason, status, teacher_note, created_at, decided_at
-       FROM holiday_requests
-       WHERE student_id = ?
-       ORDER BY created_at DESC`
-    )
-    .all(student.id);
-
-  // Class-specific & all messages
-  const messageRows = db
-    .prepare(
-      `SELECT m.id, m.target_type, m.target_class, m.title, m.body, m.created_at, u.name AS sender_name
-       FROM messages m
-       JOIN users u ON u.id = m.sender_id
-       WHERE m.target_type = 'all'
-          OR (m.target_type = 'class' AND m.target_class = ?)
-          OR (m.target_type = 'student' AND m.target_student_id = ?)
-       ORDER BY m.created_at DESC`
-    )
-    .all(student.class_level, student.id);
-
-  // Study focus sessions
-  const studySessions = db
-    .prepare(
-      `SELECT id, subject, minutes, completed_at
-       FROM study_sessions
-       WHERE student_id = ?
-       ORDER BY completed_at DESC LIMIT 10`
-    )
-    .all(student.id);
-
-  const totalStudyMinutesRow = db
-    .prepare('SELECT COALESCE(SUM(minutes), 0) AS total_mins FROM study_sessions WHERE student_id = ?')
-    .get(student.id);
-
-  // Saturday Test Marks (automatically empty every Friday for the upcoming Saturday exam)
-  const isFriday = now.getDay() === 5;
-  const lastFridayDate = getLastFridayStr(now);
-  const nextSaturdayDate = getDefaultSaturdayDateStr(now);
-  const saturdayMarkRows = isFriday
-    ? []
-    : db
-        .prepare(
-          `SELECT id, test_date, subject, marks_obtained, max_marks, remarks
-           FROM saturday_test_marks
-           WHERE student_id = ? AND test_date >= ?
-           ORDER BY test_date DESC, id DESC`
-        )
-        .all(student.id, lastFridayDate);
+  let presentTotal = 0;
+  let absentTotal = 0;
+  let holidayTotal = 0;
+  for (const row of allAttendanceRows) {
+    if (row.status === 'present') presentTotal++;
+    else if (row.status === 'absent') absentTotal++;
+    else if (row.status === 'holiday') holidayTotal++;
+  }
 
   return {
     student: serializeUser(student),
@@ -978,9 +1236,9 @@ function buildStudentDashboard(student) {
       prevMonthKey,
       records: attendanceRows,
       totals: {
-        present: Number(allAttendanceStats?.present_total || 0),
-        absent: Number(allAttendanceStats?.absent_total || 0),
-        holiday: Number(allAttendanceStats?.holiday_total || 0),
+        present: presentTotal,
+        absent: absentTotal,
+        holiday: holidayTotal,
       },
     },
     saturdayTests: {
@@ -988,7 +1246,7 @@ function buildStudentDashboard(student) {
       lastFridayDate,
       nextSaturdayDate,
       marks: saturdayMarkRows.map((m) => ({
-        id: m.id,
+        id: String(m._id),
         testDate: m.test_date,
         subject: m.subject,
         marksObtained: m.marks_obtained,
@@ -997,7 +1255,7 @@ function buildStudentDashboard(student) {
       })),
     },
     holidayRequests: holidayRows.map((h) => ({
-      id: h.id,
+      id: String(h._id),
       holidayDate: h.holiday_date,
       reason: h.reason,
       status: h.status,
@@ -1006,75 +1264,102 @@ function buildStudentDashboard(student) {
       decidedAt: h.decided_at,
     })),
     messages: messageRows.map((m) => ({
-      id: m.id,
+      id: String(m._id),
       targetType: m.target_type,
       targetClass: m.target_class,
       title: m.title,
       body: m.body,
-      senderName: m.sender_name,
+      senderName: m.sender_id?.name || 'Teacher',
       createdAt: m.created_at,
     })),
     study: {
-      totalMinutes: Number(totalStudyMinutesRow?.total_mins || 0),
-      sessions: studySessions,
+      totalMinutes: Number(studyTotals[0]?.total_mins || 0),
+      sessions: studySessions.map((s) => ({
+        id: String(s._id),
+        subject: s.subject,
+        minutes: s.minutes,
+        completed_at: s.completed_at,
+      })),
     },
   };
 }
 
-app.get('/api/teacher/students/:id/preview', requireRole('teacher'), (req, res) => {
-  const id = Number(req.params.id);
-  const student = db
-    .prepare(
-      "SELECT id, user_id, role, name, class_level, monthly_fee, fee_reminder_day FROM users WHERE id = ? AND role = 'student'"
-    )
-    .get(id);
-  if (!student) return res.status(404).json({ error: 'Student not found.' });
-  res.json(buildStudentDashboard(student));
-});
+app.get(
+  '/api/teacher/students/:id/preview',
+  requireRole('teacher'),
+  asyncHandler(async (req, res) => {
+    const id = req.params.id;
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(404).json({ error: 'Student not found.' });
+    }
+    const student = await User.findOne({ _id: id, role: 'student' })
+      .select('_id user_id role name class_level monthly_fee fee_reminder_day')
+      .lean();
+    if (!student) return res.status(404).json({ error: 'Student not found.' });
+    res.json(await buildStudentDashboard(student));
+  })
+);
 
-app.get('/api/student/dashboard', requireRole('student'), (req, res) => {
-  res.json(buildStudentDashboard(req.user));
-});
+app.get(
+  '/api/student/dashboard',
+  requireRole('student'),
+  asyncHandler(async (req, res) => {
+    res.json(await buildStudentDashboard(req.user));
+  })
+);
 
-app.post('/api/student/holiday-request', requireRole('student'), (req, res) => {
-  const { holidayDate, reason } = req.body || {};
-  const cleanDate = String(holidayDate || getTodayStr()).trim();
-  const cleanReason = String(reason || '').trim();
-  if (!cleanReason) {
-    return res.status(400).json({ error: 'Please write a reason for taking a holiday.' });
-  }
+app.post(
+  '/api/student/holiday-request',
+  requireRole('student'),
+  asyncHandler(async (req, res) => {
+    const { holidayDate, reason } = req.body || {};
+    const cleanDate = String(holidayDate || getTodayStr()).trim();
+    const cleanReason = String(reason || '').trim();
+    if (!isValidYMD(cleanDate)) {
+      return res.status(400).json({ error: 'Invalid holiday date format (expected YYYY-MM-DD).' });
+    }
+    if (!cleanReason) {
+      return res.status(400).json({ error: 'Please write a reason for taking a holiday.' });
+    }
 
-  const info = db
-    .prepare(
-      `INSERT INTO holiday_requests (student_id, holiday_date, reason, status)
-       VALUES (?, ?, ?, 'pending')`
-    )
-    .run(req.user.id, cleanDate, cleanReason);
-
-  res.status(201).json({
-    request: {
-      id: Number(info.lastInsertRowid),
-      holidayDate: cleanDate,
+    const reqDoc = await HolidayRequest.create({
+      student_id: req.user._id,
+      holiday_date: cleanDate,
       reason: cleanReason,
       status: 'pending',
-    },
-  });
-});
+    });
 
-app.post('/api/student/study-sessions', requireRole('student'), (req, res) => {
-  const { subject, minutes } = req.body || {};
-  const cleanSubject = String(subject || 'Deep Focus Study').trim();
-  const mins = Number(minutes);
-  if (!Number.isFinite(mins) || mins <= 0) {
-    return res.status(400).json({ error: 'Minutes must be greater than 0.' });
-  }
+    res.status(201).json({
+      request: {
+        id: String(reqDoc._id),
+        holidayDate: cleanDate,
+        reason: cleanReason,
+        status: 'pending',
+      },
+    });
+  })
+);
 
-  const info = db
-    .prepare(`INSERT INTO study_sessions (student_id, subject, minutes) VALUES (?, ?, ?)`)
-    .run(req.user.id, cleanSubject, Math.round(mins));
+app.post(
+  '/api/student/study-sessions',
+  requireRole('student'),
+  asyncHandler(async (req, res) => {
+    const { subject, minutes } = req.body || {};
+    const cleanSubject = String(subject || 'Deep Focus Study').trim();
+    const mins = Number(minutes);
+    if (!Number.isFinite(mins) || mins <= 0) {
+      return res.status(400).json({ error: 'Minutes must be greater than 0.' });
+    }
 
-  res.status(201).json({ id: Number(info.lastInsertRowid) });
-});
+    const session = await StudySession.create({
+      student_id: req.user._id,
+      subject: cleanSubject,
+      minutes: Math.round(mins),
+    });
+
+    res.status(201).json({ id: String(session._id) });
+  })
+);
 
 // Serve Frontend build locally if present; otherwise respond cleanly to root health checks on Render
 const distPath = path.join(__dirname, '..', 'Frontend', 'dist');
@@ -1089,6 +1374,36 @@ if (fs.existsSync(distPath)) {
   });
 }
 
-app.listen(PORT, () => {
-  console.log(`SR Class server running at http://localhost:${PORT}`);
+app.use((err, _req, res, _next) => {
+  if (err?.type === 'entity.parse.failed' || err instanceof SyntaxError) {
+    return res.status(400).json({ error: 'Invalid JSON request body.' });
+  }
+  if (err?.name === 'ValidationError' || err?.name === 'CastError') {
+    return res.status(400).json({ error: err.message || 'Invalid request data.' });
+  }
+  if (err?.code === 11000) {
+    return res.status(409).json({ error: 'Duplicate record already exists.' });
+  }
+  console.error('Server error:', err);
+  res.status(500).json({
+    error: isProd ? 'Internal server error.' : err?.message || 'Internal server error.',
+  });
 });
+
+// Start HTTP server when running as a Node.js web service (e.g. Render / local)
+if (!process.env.VERCEL) {
+  // Validate required production secrets early before accepting requests
+  getTokenSecret();
+  connectDB()
+    .then(() => {
+      app.listen(PORT, '0.0.0.0', () => {
+        console.log(`SR Class server running on port ${PORT}`);
+      });
+    })
+    .catch((err) => {
+      console.error('Failed to start server:', err.message);
+      process.exit(1);
+    });
+}
+
+export default app;

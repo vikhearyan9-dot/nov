@@ -12,4 +12,4 @@ start "" /min cmd /c "node index.js"
 timeout /t 2 /nobreak >nul
 
 echo Opening SR Class in your browser...
-start "" "http://localhost:3000"
+start "" "http://localhost:5000"
